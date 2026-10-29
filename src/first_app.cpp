@@ -5,6 +5,12 @@
 #include "lve_camera.hpp"
 #include "systems/point_light_system.hpp"
 #include "systems/simple_render_system.hpp"
+#include "systems/skinned_render_system.hpp"
+
+#include "lve_animation.hpp"
+#include "lve_motion_matching.hpp"
+#include "lve_skinned_character.hpp"
+#include "lve_skinned_model.hpp"
 
 // libs
 #define GLM_FORCE_RADIANS
@@ -15,16 +21,24 @@
 // std
 #include <array>
 #include <cassert>
+#include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <iostream>
 #include <stdexcept>
+
+#ifndef ENGINE_DIR
+#define ENGINE_DIR "../"
+#endif
 
 namespace lve {
 
 FirstApp::FirstApp() {
   globalPool =
       LveDescriptorPool::Builder(lveDevice)
-          .setMaxSets(LveSwapChain::MAX_FRAMES_IN_FLIGHT)
+          .setMaxSets(100)  // global (x frames en vuelo) + un set de huesos por frame y personaje
           .addPoolSize(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, LveSwapChain::MAX_FRAMES_IN_FLIGHT)
+          .addPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 50)
           .build();
   loadGameObjects();
 }
@@ -66,6 +80,84 @@ void FirstApp::run() {
       globalSetLayout->getDescriptorSetLayout()};
   LveCamera camera{};
 
+  // ================== personaje con huesos + animación + motion matching ==================
+  auto jointSetLayout = SkinnedCharacter::createJointSetLayout(lveDevice);
+  SkinnedRenderSystem skinnedRenderSystem{
+      lveDevice,
+      lveRenderer.getSwapChainRenderPass(),
+      globalSetLayout->getDescriptorSetLayout(),
+      jointSetLayout->getDescriptorSetLayout()};
+
+  // 1) Malla + esqueleto (+ animaciones que traiga el propio archivo)
+  std::shared_ptr<LveSkinnedModel> charModel =
+      LveSkinnedModel::createModelFromFile(lveDevice, "models/character/character.glb");
+
+  // 2) Clips extra, uno por archivo (p. ej. descargas de Mixamo "sin In Place", convertidas a .glb).
+  //    Los que no existan se ignoran con un aviso. EDITA ESTA LISTA.
+  // Carga automáticamente todos los .glb de models/character (menos character.glb) como clips.
+  std::vector<std::string> extraClipFiles;
+  {
+    namespace fs = std::filesystem;
+    std::vector<std::string> found;
+    const std::string dir = "models/character";
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(std::string(ENGINE_DIR) + dir, ec)) {
+      if (e.path().extension() == ".glb" && e.path().filename() != "character.glb") {
+        found.push_back(dir + "/" + e.path().filename().string());
+      }
+    }
+    std::sort(found.begin(), found.end());
+    extraClipFiles = found;
+  }
+  for (const auto& file : extraClipFiles) {
+    try {
+      auto extra = LveSkinnedModel::loadAnimationsFromFile(file, charModel->skeleton());
+      for (auto& c : extra) charModel->clips().push_back(std::move(c));
+    } catch (const std::exception& e) {
+      std::cerr << "[clips] omitido " << file << ": " << e.what() << "\n";
+    }
+  }
+  {  // descarta clips vacíos (p. ej. la animación sin contenido que trae el FBX del personaje)
+    auto& cl = charModel->clips();
+    cl.erase(
+        std::remove_if(cl.begin(), cl.end(), [](const AnimationClip& c) { return c.duration <= 0.f; }),
+        cl.end());
+  }
+  for (size_t i = 0; i < charModel->clips().size(); i++) {
+    auto& c = charModel->clips()[i];
+    std::cout << "  clip " << i + 1 << ": " << c.name << " (" << c.duration << " s)\n";
+  }
+
+  SkinnedCharacter character{lveDevice, charModel, *jointSetLayout, *globalPool};
+
+  // 3) Motion matching. Ajusta los nombres de huesos si tu rig no es Mixamo.
+  MotionMatchingConfig mmConfig{};
+  // mmConfig.flipForward = true;  // si tu modelo mira hacia -Z
+  MotionMatcher matcher{charModel->skeleton(), charModel->clips(), mmConfig};
+  MotionKinematics kinematics{charModel->skeleton(), mmConfig};
+  AnimationPlayer player{};
+  // Si el esqueleto no tiene los huesos que pide motion matching (p. ej. CesiumMan), arranca en modo reproducción
+  bool motionMatchingMode = matcher.ready();
+  int lastPrintedClip = -1;
+
+  // LVE tiene +Y hacia ABAJO: rotamos 180° sobre X para pasar del glTF (Y arriba) al mundo de LVE.
+  // Ajusta kCharacterScale (en metros del glTF -> unidades LVE) y la altura del suelo (0.5).
+  const float kCharacterScale = 0.5f;
+  const glm::mat4 modelToLve =
+      glm::translate(glm::mat4(1.f), glm::vec3(0.f, .5f, 0.f)) *
+      glm::scale(glm::mat4(1.f), glm::vec3(kCharacterScale)) *
+      glm::rotate(glm::mat4(1.f), glm::pi<float>(), glm::vec3(1.f, 0.f, 0.f));
+  const float walkSpeed = 1.4f, runSpeed = 3.8f;  // m/s del espacio del glTF
+  character.modelMatrix = modelToLve;
+
+  // Billboards de depuración: 3 puntos amarillos = trayectoria predicha (+0.2, +0.4, +0.6 s)
+  LveGameObject::id_t trajLightIds[3];
+  for (int i = 0; i < 3; i++) {
+    auto l = LveGameObject::makePointLight(0.1f, 0.02f, glm::vec3(1.f, 1.f, 0.f));
+    trajLightIds[i] = l.getId();
+    gameObjects.emplace(l.getId(), std::move(l));
+  }
+
   auto viewerObject = LveGameObject::createGameObject();
   viewerObject.transform.translation.z = -2.5f;
   KeyboardMovementController cameraController{};
@@ -79,7 +171,57 @@ void FirstApp::run() {
         std::chrono::duration<float, std::chrono::seconds::period>(newTime - currentTime).count();
     currentTime = newTime;
 
+    frameTime = glm::min(frameTime, 0.05f);  // evita saltos enormes de motion matching
+
     cameraController.moveInPlaneXZ(lveWindow.getGLFWwindow(), frameTime, viewerObject);
+
+    // ---- input del personaje: I/J/K/L mover, U correr, M = motion matching, 1..9 = clip ----
+    {
+      GLFWwindow* win = lveWindow.getGLFWwindow();
+      auto down = [&](int key) { return glfwGetKey(win, key) == GLFW_PRESS; };
+
+      if (down(GLFW_KEY_M) && matcher.ready()) motionMatchingMode = true;
+      for (int k = 0; k < 9; k++) {
+        if (down(GLFW_KEY_1 + k) && k < static_cast<int>(charModel->clips().size())) {
+          motionMatchingMode = false;
+          player.play(k);
+        }
+      }
+
+      if (motionMatchingMode) {
+        glm::vec2 in{0.f};  // (x, z) en ejes de LVE
+        if (down(GLFW_KEY_I)) in.y += 1.f;
+        if (down(GLFW_KEY_K)) in.y -= 1.f;
+        if (down(GLFW_KEY_L)) in.x += 1.f;
+        if (down(GLFW_KEY_J)) in.x -= 1.f;
+        glm::vec2 desired{0.f};
+        if (glm::length(in) > 0.f) {
+          desired = glm::normalize(in) * (down(GLFW_KEY_U) ? runSpeed : walkSpeed);
+        }
+        desired.y = -desired.y;  // Z de LVE -> Z del espacio modelo (rotación de 180° sobre X)
+
+        matcher.update(frameTime, desired);
+        if (matcher.currentClip() != lastPrintedClip) {  // evidencia: la consola muestra cada salto
+          lastPrintedClip = matcher.currentClip();
+          std::cout << "[MM] clip: " << charModel->clips()[lastPrintedClip].name << " @ "
+                    << matcher.currentTime() << " s\n";
+        }
+        character.setPose(matcher.pose());
+        character.modelMatrix = modelToLve * matcher.worldMatrix();
+
+        for (int i = 0; i < 3; i++) {  // billboards de la trayectoria
+          gameObjects.at(trajLightIds[i]).transform.translation =
+              glm::vec3(modelToLve * glm::vec4(matcher.predictedTrajectory()[i], 1.f));
+        }
+      } else if (!charModel->clips().empty()) {
+        player.update(frameTime, charModel->clips());
+        const auto& clip = charModel->clips()[player.clip];
+        character.setPose(
+            kinematics.valid() ? kinematics.rootRemovedPose(clip, player.time)
+                               : sampleClip(charModel->skeleton(), clip, player.time));
+        character.modelMatrix = modelToLve;
+      }
+    }
     camera.setViewYXZ(viewerObject.transform.translation, viewerObject.transform.rotation);
 
     float aspect = lveRenderer.getAspectRatio();
@@ -109,6 +251,7 @@ void FirstApp::run() {
 
       // order here matters
       simpleRenderSystem.renderGameObjects(frameInfo);
+      skinnedRenderSystem.render(frameInfo, {&character});
       pointLightSystem.render(frameInfo);
 
       lveRenderer.endSwapChainRenderPass(commandBuffer);
