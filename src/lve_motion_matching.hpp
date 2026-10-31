@@ -35,12 +35,40 @@ struct MotionMatchingConfig {
   // Se decide por el nombre del clip (sin distinguir mayúsculas). nonLoop gana sobre loop.
   std::vector<std::string> loopKeywords = {"idle", "walk", "run", "strafe"};
   std::vector<std::string> nonLoopKeywords = {"start", "stop", "turn"};
+  // Clips que se cargan pero motion matching NO usa como candidatos (los strafes mueven de lado
+  // sin girar y este sistema no los modela).
+  std::vector<std::string> excludeKeywords = {"strafe"};
+  float minTransitionTime = 0.2f;  // tiempo mínimo entre saltos (anti-vibración)
+  // Si el nuevo coste es menos de esta fracción del actual, salta sin esperar minTransitionTime
+  // (reacción rápida a cambios claros, como soltar las teclas). 0 = desactivado.
+  float urgentThreshold = 0.35f;
+  float brakeTau = 0.12f;  // como trajectoryTau, pero al frenar (más corto = frena antes)
+  // Clips de parada: se reproducen más rápido y, en cuanto el personaje queda quieto,
+  // se salta a un clip cíclico estacionario (idle) sin esperar a que termine el clip.
+  std::vector<std::string> stopKeywords = {"stop"};
+  float stopClipSpeed = 1.5f;
+  bool settleToIdle = true;
+  bool logTransitions = true;      // imprime cada salto en la consola
+  float minCostImprovement = 0.05f;  // un salto debe mejorar el coste al menos esto (evita saltos inútiles)
+  // Giro automático hacia la dirección deseada (rad/s). Sirve cuando no hay clips de giro;
+  // con buenos clips de giro puedes bajarlo o ponerlo a 0.
+  float steerTurnRate = 2.0f;       // velocidad máxima de giro (rad/s) a velocidad normal
+  float steerAccel = 8.0f;          // aceleración angular (rad/s²): el giro arranca y termina suave
+  float steerSpeedRef = 1.0f;       // a menos velocidad (m/s) el giro se reduce (evita pivotar clavado)
+  float steerMinScale = 0.6f;       // fracción de la velocidad de giro cuando está parado
+  // Para decidir qué clip usar, se supone que el personaje ya giró como máximo esto (rad):
+  // así empieza a caminar enseguida y gira mientras avanza, en vez de quedarse parado pivotando.
+  float queryTurnLimit = 0.7f;
 
   float fps = 30.f;                                  // resolución de la base de datos
   float trajectoryTimes[3] = {0.2f, 0.4f, 0.6f};     // segundos hacia el futuro
-  float searchInterval = 0.1f;                       // cada cuánto se busca
-  float blendTime = 0.2f;                            // crossfade tras un salto
-  float transitionThreshold = 0.9f;                  // salta solo si coste_nuevo < coste_actual * esto
+  float searchInterval = 0.05f;                      // cada cuánto se busca
+  float blendTime = 0.2f;                            // crossfade tras un salto (si useInertialization = false)
+  // Inertialization: en vez de mezclar con el clip anterior, se sigue el clip nuevo y se
+  // desvanece suavemente la diferencia de pose Y de velocidad. Más fluido y sin "fantasmas".
+  bool useInertialization = true;
+  float inertializationHalflife = 0.1f;              // segundos; menor = transición más rápida
+  float transitionThreshold = 0.8f;                  // salta solo si coste_nuevo < coste_actual * esto
   float trajectoryTau = 0.25f;                       // cuánto tarda la velocidad en alcanzar la deseada
 
   // Pesos por grupo de features
@@ -110,13 +138,15 @@ class MotionDatabase {
   int rowOf(int clip, float time) const;
   float timeOf(int row) const { return refs_[row].frame / clipFps_[refs_[row].clip]; }
   bool isLoop(int clip) const { return clipLoop_[clip] != 0; }
+  float loopSpeed(int clip) const { return clipSpeed_[clip]; }  // m/s de la raíz en un bucle
   const float* normalizedRow(int row) const { return &data_[static_cast<size_t>(row) * kDim]; }
 
   // Normaliza (media/desviación por grupo + pesos) las dimensiones [from, to) de v
   void normalizeDims(float* v, int from, int to) const;
   float cost(const float* a, const float* b) const;
   // Fuerza bruta. Devuelve la fila más cercana (o -1) y su coste.
-  int search(const float* normalizedQuery, float* outCost) const;
+  // onlyStationaryLoops: restringe la búsqueda a clips cíclicos casi sin movimiento (idle).
+  int search(const float* normalizedQuery, float* outCost, bool onlyStationaryLoops = false) const;
 
  private:
   static int groupOf(int dim);
@@ -126,6 +156,7 @@ class MotionDatabase {
   std::vector<int> clipOffset_;
   std::vector<int> clipFrames_;
   std::vector<char> clipLoop_;
+  std::vector<float> clipSpeed_;
   std::vector<float> clipFps_;  // frames por segundo de cada clip (los bucles se ajustan para cerrar exacto)
   std::vector<float> data_;  // filas normalizadas
   std::array<float, kDim> mean_{};
@@ -150,16 +181,21 @@ class MotionMatcher {
   float yaw() const { return yaw_; }
   glm::vec2 velocity() const { return velocity_; }
   void setPosition(glm::vec3 p) { position_ = p; }
+  void setYaw(float y) { yaw_ = y; }  // 0 = mira hacia +Z del espacio del glTF
 
   // Trayectoria predicha en coordenadas de mundo (para dibujar con billboards)
   const std::array<glm::vec3, 3>& predictedTrajectory() const { return debugTrajectory_; }
   int currentClip() const { return curClip_; }
+  int transitionCount() const { return transitions_; }
   float currentTime() const { return curTime_; }
   bool ready() const { return kin_.valid() && db_.rowCount() > 0; }
+  // Velocidad real (m/s) de un clip cíclico cuyo nombre contenga `keyword` (p. ej. "walk"); -1 si no hay.
+  float cycleSpeed(const std::string& keyword) const;
 
  private:
   void buildQuery(glm::vec2 desiredVelocity, int curRow, std::array<float, MotionDatabase::kDim>& q);
   void startTransition(int row);
+  Pose applyInertia(const Pose& p, float t) const;
 
   const Skeleton& skeleton_;
   const std::vector<AnimationClip>& clips_;
@@ -174,6 +210,19 @@ class MotionMatcher {
   bool blending_ = false;
   float blendT_ = 0.f;
   float searchTimer_ = 0.f;
+  float sinceTransition_ = 1e9f;
+  int transitions_ = 0;
+  float yawRate_ = 0.f;
+
+  // inertialization: offsets por hueso (posición y rotación como vector eje*ángulo) y sus velocidades
+  struct BoneOffset {
+    glm::vec3 xT{0.f}, vT{0.f}, xR{0.f}, vR{0.f};
+  };
+  std::vector<BoneOffset> inert_;
+  float inertTime_ = 0.f;
+  bool inertActive_ = false;
+  bool transitionPending_ = false;
+  std::vector<float> timeScale_;  // velocidad de reproducción de cada clip
 
   glm::vec3 position_{0.f};
   float yaw_ = 0.f;

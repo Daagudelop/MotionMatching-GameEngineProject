@@ -118,10 +118,20 @@ void LveDevice::pickPhysicalDevice() {
   std::vector<VkPhysicalDevice> devices(deviceCount);
   vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
 
+  // Elige la mejor GPU adecuada: discreta > integrada > otras (antes se usaba la primera de la lista)
+  int bestScore = -1;
   for (const auto &device : devices) {
-    if (isDeviceSuitable(device)) {
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(device, &props);
+    const bool suitable = isDeviceSuitable(device);
+    std::cout << "  GPU: " << props.deviceName << (suitable ? "" : "  (no apta)") << std::endl;
+    if (!suitable) continue;
+    int score = 1;
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 3;
+    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 2;
+    if (score > bestScore) {
+      bestScore = score;
       physicalDevice = device;
-      break;
     }
   }
 

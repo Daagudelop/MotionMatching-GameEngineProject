@@ -23,6 +23,7 @@
 #include <cassert>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -135,10 +136,12 @@ void FirstApp::run() {
   // mmConfig.flipForward = true;  // si tu modelo mira hacia -Z
   MotionMatcher matcher{charModel->skeleton(), charModel->clips(), mmConfig};
   MotionKinematics kinematics{charModel->skeleton(), mmConfig};
+  matcher.setYaw(glm::pi<float>());  // al arrancar mira hacia el fondo de la escena (lejos de la cámara)
   AnimationPlayer player{};
   // Si el esqueleto no tiene los huesos que pide motion matching (p. ej. CesiumMan), arranca en modo reproducción
   bool motionMatchingMode = matcher.ready();
-  int lastPrintedClip = -1;
+  float hudTime = 0.f, hudWorst = 0.f;  // HUD en el título de la ventana
+  int hudFrames = 0, hudLastTransitions = 0;
 
   // LVE tiene +Y hacia ABAJO: rotamos 180° sobre X para pasar del glTF (Y arriba) al mundo de LVE.
   // Ajusta kCharacterScale (en metros del glTF -> unidades LVE) y la altura del suelo (0.5).
@@ -147,7 +150,15 @@ void FirstApp::run() {
       glm::translate(glm::mat4(1.f), glm::vec3(0.f, .5f, 0.f)) *
       glm::scale(glm::mat4(1.f), glm::vec3(kCharacterScale)) *
       glm::rotate(glm::mat4(1.f), glm::pi<float>(), glm::vec3(1.f, 0.f, 0.f));
-  const float walkSpeed = 1.4f, runSpeed = 3.8f;  // m/s del espacio del glTF
+  // Velocidades deseadas = velocidad REAL de los ciclos de walk/run (si no coinciden, el sistema
+  // salta continuamente entre clips y el personaje "brinca").
+  float walkSpeed = 1.4f, runSpeed = 3.8f;
+  {
+    float w = matcher.cycleSpeed("walk"), r = matcher.cycleSpeed("run");
+    if (w > 0.f) walkSpeed = w;
+    if (r > 0.f) runSpeed = r;
+    std::cout << "[MM] velocidad de caminar: " << walkSpeed << " m/s, correr: " << runSpeed << " m/s\n";
+  }
   character.modelMatrix = modelToLve;
 
   // Billboards de depuración: 3 puntos amarillos = trayectoria predicha (+0.2, +0.4, +0.6 s)
@@ -170,6 +181,37 @@ void FirstApp::run() {
     float frameTime =
         std::chrono::duration<float, std::chrono::seconds::period>(newTime - currentTime).count();
     currentTime = newTime;
+
+    // HUD en el título de la ventana: FPS, peor frame, clip actual, velocidad y saltos/s
+    hudTime += frameTime;
+    hudFrames++;
+    hudWorst = glm::max(hudWorst, frameTime);
+    if (hudTime >= 0.5f) {
+      std::string clipName = "-";
+      if (!charModel->clips().empty()) {
+        int ci = (motionMatchingMode && matcher.ready()) ? matcher.currentClip() : player.clip;
+        if (ci >= 0 && ci < static_cast<int>(charModel->clips().size())) {
+          clipName = charModel->clips()[ci].name;
+        }
+      }
+      int jumps = matcher.transitionCount() - hudLastTransitions;
+      hudLastTransitions = matcher.transitionCount();
+      char title[256];
+      std::snprintf(
+          title,
+          sizeof(title),
+          "%s | %.0f FPS (peor frame %.0f ms) | %s | v=%.2f m/s | %.1f saltos/s",
+          motionMatchingMode ? "MOTION MATCHING" : "REPRODUCCION",
+          hudFrames / hudTime,
+          hudWorst * 1000.f,
+          clipName.c_str(),
+          glm::length(matcher.velocity()),
+          jumps / hudTime);
+      glfwSetWindowTitle(lveWindow.getGLFWwindow(), title);
+      hudTime = 0.f;
+      hudFrames = 0;
+      hudWorst = 0.f;
+    }
 
     frameTime = glm::min(frameTime, 0.05f);  // evita saltos enormes de motion matching
 
@@ -201,11 +243,6 @@ void FirstApp::run() {
         desired.y = -desired.y;  // Z de LVE -> Z del espacio modelo (rotación de 180° sobre X)
 
         matcher.update(frameTime, desired);
-        if (matcher.currentClip() != lastPrintedClip) {  // evidencia: la consola muestra cada salto
-          lastPrintedClip = matcher.currentClip();
-          std::cout << "[MM] clip: " << charModel->clips()[lastPrintedClip].name << " @ "
-                    << matcher.currentTime() << " s\n";
-        }
         character.setPose(matcher.pose());
         character.modelMatrix = modelToLve * matcher.worldMatrix();
 

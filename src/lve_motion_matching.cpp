@@ -37,12 +37,34 @@ bool containsAny(const std::string& s, const std::vector<std::string>& keys) {
   return false;
 }
 
-bool isLoopingClip(const AnimationClip& clip, const MotionMatchingConfig& cfg) {
-  if (clip.duration <= 0.f) return false;
+std::string lowerName(const AnimationClip& clip) {
   std::string n = clip.name;
   for (auto& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return n;
+}
+
+bool isLoopingClip(const AnimationClip& clip, const MotionMatchingConfig& cfg) {
+  if (clip.duration <= 0.f) return false;
+  std::string n = lowerName(clip);
   if (containsAny(n, cfg.nonLoopKeywords)) return false;
   return containsAny(n, cfg.loopKeywords);
+}
+
+// log/exp de cuaterniones como vector eje*ángulo (camino corto)
+glm::vec3 quatLog(glm::quat q) {
+  if (q.w < 0.f) q = -q;
+  const glm::vec3 v(q.x, q.y, q.z);
+  const float len = glm::length(v);
+  if (len < 1e-7f) return v * 2.f;
+  return v / len * (2.f * std::atan2(len, q.w));
+}
+
+glm::quat quatExp(const glm::vec3& r) {
+  const float a = glm::length(r);
+  if (a < 1e-7f) return glm::normalize(glm::quat(1.f, r.x * 0.5f, r.y * 0.5f, r.z * 0.5f));
+  const glm::vec3 ax = r / a;
+  const float s = std::sin(a * 0.5f);
+  return glm::quat(std::cos(a * 0.5f), ax.x * s, ax.y * s, ax.z * s);
 }
 
 }  // namespace
@@ -143,6 +165,7 @@ void MotionDatabase::build(
   clipOffset_.clear();
   clipFrames_.clear();
   clipLoop_.clear();
+  clipSpeed_.clear();
   clipFps_.clear();
   data_.clear();
 
@@ -161,11 +184,13 @@ void MotionDatabase::build(
     // en un bucle ajustamos el paso para que el último frame enlace exactamente con el primero
     const float cfps = loop ? frames / clip.duration : fps_;
     const float dt = 1.f / cfps;
+    const bool excluded = containsAny(lowerName(clip), cfg.excludeKeywords);
     loopCount += loop;
 
     clipOffset_.push_back(static_cast<int>(refs_.size()));
     clipFrames_.push_back(frames);
     clipLoop_.push_back(loop);
+    clipSpeed_.push_back(0.f);
     clipFps_.push_back(cfps);
 
     std::vector<MotionKinematics::State> S(frames);
@@ -181,6 +206,7 @@ void MotionDatabase::build(
       loopDelta = end.frame.pos - S[0].frame.pos;
       loopDelta.y = 0.f;
       loopDyaw = wrapAngle(end.frame.yaw - S[0].frame.yaw);
+      clipSpeed_.back() = glm::length(loopDelta) / clip.duration;
     }
     // estado en el frame idx; en un bucle idx puede pasar de `frames` (da la vuelta)
     auto stateAt = [&](int idx) {
@@ -234,7 +260,7 @@ void MotionDatabase::build(
         row[22 + 2 * i] = std::cos(dyaw);
       }
 
-      refs_.push_back({static_cast<int>(c), f, loop || t + horizon <= clip.duration + 1e-4f});
+      refs_.push_back({static_cast<int>(c), f, !excluded && (loop || t + horizon <= clip.duration + 1e-4f)});
       raw.insert(raw.end(), row, row + kDim);
     }
   }
@@ -270,7 +296,9 @@ void MotionDatabase::build(
   std::cout << "[MotionMatching] base de datos: " << rows << " frames (" << searchable
             << " buscables) de " << clips.size() << " clips, " << loopCount << " cíclicos:\n";
   for (size_t c = 0; c < clips.size(); c++) {
-    std::cout << "   " << (clipLoop_[c] ? "[bucle] " : "        ") << clips[c].name << "\n";
+    std::cout << "   " << (clipLoop_[c] ? "[bucle] " : "        ") << clips[c].name;
+    if (clipLoop_[c]) std::cout << "  (" << clipSpeed_[c] << " m/s)";
+    std::cout << "\n";
   }
 }
 
@@ -297,11 +325,12 @@ float MotionDatabase::cost(const float* a, const float* b) const {
   return c;
 }
 
-int MotionDatabase::search(const float* q, float* outCost) const {
+int MotionDatabase::search(const float* q, float* outCost, bool onlyStationaryLoops) const {
   float best = FLT_MAX;
   int bestRow = -1;
   for (int r = 0; r < rowCount(); r++) {
     if (!refs_[r].searchable) continue;
+    if (onlyStationaryLoops && !(isLoop(refs_[r].clip) && clipSpeed_[refs_[r].clip] < 0.1f)) continue;
     const float* row = normalizedRow(r);
     float c = 0.f;
     for (int d = 0; d < kDim && c < best; d++) {
@@ -327,6 +356,10 @@ MotionMatcher::MotionMatcher(
     const MotionMatchingConfig& config)
     : skeleton_{skeleton}, clips_{clips}, cfg_{config}, kin_{skeleton, config} {
   db_.build(skeleton, clips, config);
+  timeScale_.assign(clips.size(), 1.f);
+  for (size_t i = 0; i < clips.size(); i++) {
+    if (containsAny(lowerName(clips[i]), cfg_.stopKeywords)) timeScale_[i] = cfg_.stopClipSpeed;
+  }
   outPose_ = skeleton.bindPose;
   if (!ready()) return;
 
@@ -345,10 +378,41 @@ glm::mat4 MotionMatcher::worldMatrix() const {
          glm::rotate(glm::mat4(1.f), yaw_, glm::vec3(0, 1, 0));
 }
 
+float MotionMatcher::cycleSpeed(const std::string& keyword) const {
+  if (!ready()) return -1.f;
+  for (size_t i = 0; i < clips_.size(); i++) {
+    std::string n = lowerName(clips_[i]);
+    if (db_.isLoop(static_cast<int>(i)) && !containsAny(n, cfg_.excludeKeywords) &&
+        n.find(keyword) != std::string::npos) {
+      return db_.loopSpeed(static_cast<int>(i));
+    }
+  }
+  return -1.f;
+}
+
+Pose MotionMatcher::applyInertia(const Pose& p, float t) const {
+  Pose out = p;
+  if (!inertActive_ || t < 0.f) return out;
+  const float lambda = 0.693147f / std::max(cfg_.inertializationHalflife, 1e-3f);
+  const float e = std::exp(-lambda * t);
+  for (size_t b = 0; b < out.size() && b < inert_.size(); b++) {
+    const BoneOffset& o = inert_[b];
+    const glm::vec3 xT = (o.xT + (o.vT + lambda * o.xT) * t) * e;
+    const glm::vec3 xR = (o.xR + (o.vR + lambda * o.xR) * t) * e;
+    out[b].t += xT;
+    out[b].r = glm::normalize(quatExp(xR) * out[b].r);
+  }
+  return out;
+}
+
 void MotionMatcher::startTransition(int row) {
-  if (cfg_.blendTime > 0.f) {
-    oldClip_ = curClip_;
-    oldTime_ = curTime_;
+  sinceTransition_ = 0.f;
+  transitions_++;
+  oldClip_ = curClip_;
+  oldTime_ = curTime_;
+  if (cfg_.useInertialization) {
+    transitionPending_ = true;
+  } else if (cfg_.blendTime > 0.f) {
     blending_ = true;
     blendT_ = 0.f;
   }
@@ -363,9 +427,17 @@ void MotionMatcher::buildQuery(
   for (int d = 0; d < MotionDatabase::kPoseDims; d++) q[d] = cur[d];
 
   // trayectoria: la velocidad actual converge exponencialmente a la deseada
-  const float k = 1.f / std::max(cfg_.trajectoryTau, 1e-3f);
+  const bool braking = glm::length(desired) < glm::length(velocity_);
+  const float k = 1.f / std::max(braking ? cfg_.brakeTau : cfg_.trajectoryTau, 1e-3f);
   const glm::vec2 v0 = velocity_;
-  const glm::vec2 facing(std::sin(yaw_), std::cos(yaw_));
+  // yaw "efectivo" para la consulta: se supone que el personaje ya giró (como máximo queryTurnLimit)
+  // hacia la dirección deseada, porque el giro continuo lo hace la dirección de avance.
+  float yawQ = yaw_;
+  if (cfg_.steerTurnRate > 0.f && glm::length(desired) > 0.1f) {
+    const float diff = wrapAngle(std::atan2(desired.x, desired.y) - yaw_);
+    yawQ = yaw_ + std::clamp(diff, -cfg_.queryTurnLimit, cfg_.queryTurnLimit);
+  }
+  const glm::vec2 facing(std::sin(yawQ), std::cos(yawQ));
   for (int i = 0; i < 3; i++) {
     float h = cfg_.trajectoryTimes[i];
     float e = std::exp(-k * h);
@@ -373,9 +445,10 @@ void MotionMatcher::buildQuery(
     glm::vec2 pos = desired * h + (v0 - desired) * ((1.f - e) / k);
 
     glm::vec2 dir = (glm::length(vel) > 0.1f) ? glm::normalize(vel) : facing;
-    float dyaw = wrapAngle(std::atan2(dir.x, dir.y) - yaw_);
+    float dyaw = wrapAngle(std::atan2(dir.x, dir.y) - yawQ);
+    if (cfg_.steerTurnRate > 0.f) dyaw = std::clamp(dyaw, -cfg_.queryTurnLimit, cfg_.queryTurnLimit);
 
-    glm::vec3 local = toLocalVec(yaw_, glm::vec3(pos.x, 0.f, pos.y));
+    glm::vec3 local = toLocalVec(yawQ, glm::vec3(pos.x, 0.f, pos.y));
     q[15 + 2 * i] = local.x;
     q[16 + 2 * i] = local.z;
     q[21 + 2 * i] = std::sin(dyaw);
@@ -391,6 +464,7 @@ void MotionMatcher::update(float dt, glm::vec2 desiredVelocity) {
 
   // ---- 1. búsqueda (cada searchInterval, o a la fuerza si el frame actual no es buscable)
   searchTimer_ += dt;
+  sinceTransition_ += dt;
   int row = db_.rowOf(curClip_, curTime_);
   const bool searchable = db_.ref(row).searchable;
   if (searchTimer_ >= cfg_.searchInterval || !searchable) {
@@ -405,8 +479,37 @@ void MotionMatcher::update(float dt, glm::vec2 desiredVelocity) {
       const bool sameSpot = br.clip == curClip_ && std::abs(br.frame - db_.ref(row).frame) <= 2;
       if (!sameSpot) {
         float curCost = searchable ? db_.cost(q.data(), db_.normalizedRow(row)) : FLT_MAX;
-        if (!searchable || bestCost < curCost * cfg_.transitionThreshold) startTransition(best);
+        const bool better = !searchable || (bestCost < curCost * cfg_.transitionThreshold &&
+                                            curCost - bestCost > cfg_.minCostImprovement);
+        const bool allowed = !searchable || sinceTransition_ >= cfg_.minTransitionTime ||
+                             bestCost < curCost * cfg_.urgentThreshold;
+        if (better && allowed) {
+          if (cfg_.logTransitions) {
+            std::cout << "[MM] salto: " << clips_[curClip_].name << " @" << curTime_ << " -> "
+                      << clips_[br.clip].name << " @" << db_.timeOf(best);
+            if (searchable) std::cout << "  (coste " << curCost << " -> " << bestCost << ")";
+            else std::cout << "  (fin de clip)";
+            std::cout << "\n";
+          }
+          startTransition(best);
+        }
       }
+    }
+  }
+
+  // ---- 1b. parada completada: sal del clip de parada hacia idle en cuanto el personaje queda quieto
+  if (cfg_.settleToIdle && timeScale_[curClip_] != 1.f && glm::length(desiredVelocity) < 0.05f &&
+      glm::length(velocity_) < 0.12f && sinceTransition_ > cfg_.minTransitionTime) {
+    std::array<float, MotionDatabase::kDim> q{};
+    buildQuery(desiredVelocity, db_.rowOf(curClip_, curTime_), q);
+    float c = 0.f;
+    int idleRow = db_.search(q.data(), &c, true);
+    if (idleRow >= 0) {
+      if (cfg_.logTransitions) {
+        std::cout << "[MM] parada completa: " << clips_[curClip_].name << " @" << curTime_ << " -> "
+                  << clips_[db_.ref(idleRow).clip].name << " @" << db_.timeOf(idleRow) << "\n";
+      }
+      startTransition(idleRow);
     }
   }
 
@@ -414,7 +517,7 @@ void MotionMatcher::update(float dt, glm::vec2 desiredVelocity) {
   const AnimationClip& clip = clips_[curClip_];
   const bool loop = db_.isLoop(curClip_) && clip.duration > 0.f;
   const float prevT = curTime_;
-  float newT = curTime_ + dt;
+  float newT = curTime_ + dt * timeScale_[curClip_];
   bool wrapped = false;
   if (loop) {
     if (newT >= clip.duration) {
@@ -446,15 +549,80 @@ void MotionMatcher::update(float dt, glm::vec2 desiredVelocity) {
   } else {
     applyRoot(a, b);
   }
+  // giro automático hacia la dirección deseada, con aceleración angular limitada (arranca y termina suave)
+  {
+    float wantRate = 0.f;
+    if (cfg_.steerTurnRate > 0.f && glm::length(desiredVelocity) > 0.1f) {
+      const float target = std::atan2(desiredVelocity.x, desiredVelocity.y);
+      const float diff = wrapAngle(target - yaw_);
+      const float scale = std::clamp(glm::length(velocity_) / std::max(cfg_.steerSpeedRef, 1e-3f),
+                                     cfg_.steerMinScale, 1.f);
+      const float maxRate = cfg_.steerTurnRate * scale;
+      wantRate = std::clamp(diff * 4.f, -maxRate, maxRate);
+    }
+    const float maxDelta = cfg_.steerAccel * dt;
+    yawRate_ += std::clamp(wantRate - yawRate_, -maxDelta, maxDelta);
+    yaw_ = wrapAngle(yaw_ + yawRate_ * dt);
+  }
   if (dt > 1e-5f) {
     glm::vec2 measured(totalD.x / dt, totalD.z / dt);
     velocity_ = glm::mix(velocity_, measured, std::min(1.f, dt * 10.f));
   }
 
-  // ---- 3. pose final (con crossfade si hubo un salto)
-  if (blending_) {
+  // ---- 3. pose final
+  if (cfg_.useInertialization) {
+    if (inertActive_) inertTime_ += dt;
+
+    if (transitionPending_) {
+      transitionPending_ = false;
+
+      // pose del clip anterior ahora y un frame antes (para estimar su velocidad)
+      const AnimationClip& oc = clips_[oldClip_];
+      const float oscale = timeScale_[oldClip_];
+      const bool oloop = db_.isLoop(oldClip_) && oc.duration > 0.f;
+      auto wrapT = [&](float t) {
+        if (oloop) {
+          t = std::fmod(t, oc.duration);
+          return t < 0.f ? t + oc.duration : t;
+        }
+        return std::clamp(t, 0.f, oc.duration);
+      };
+      oldTime_ = wrapT(oldTime_ + dt * oscale);
+      Pose po = kin_.rootRemovedPose(oc, oldTime_);
+      Pose poP = kin_.rootRemovedPose(oc, wrapT(oldTime_ - dt * oscale));
+      if (inertActive_) {  // venía de otra inertialization: incluye su offset restante
+        po = applyInertia(po, inertTime_);
+        poP = applyInertia(poP, inertTime_ - dt);
+      }
+
+      // pose del clip nuevo ahora y un frame antes
+      const float nscale = timeScale_[curClip_];
+      Pose pcP = kin_.rootRemovedPose(clip, std::max(0.f, curTime_ - dt * nscale));
+
+      inert_.assign(pc.size(), BoneOffset{});
+      for (size_t b = 0; b < pc.size(); b++) {
+        const glm::vec3 xT = po[b].t - pc[b].t;
+        const glm::vec3 xTp = poP[b].t - pcP[b].t;
+        const glm::vec3 xR = quatLog(po[b].r * glm::inverse(pc[b].r));
+        const glm::vec3 xRp = quatLog(poP[b].r * glm::inverse(pcP[b].r));
+        inert_[b].xT = xT;
+        inert_[b].vT = (xT - xTp) / dt;
+        inert_[b].xR = xR;
+        inert_[b].vR = (xR - xRp) / dt;
+      }
+      inertTime_ = 0.f;
+      inertActive_ = true;
+    }
+
+    if (inertActive_) {
+      outPose_ = applyInertia(pc, inertTime_);
+      if (inertTime_ > 8.f * cfg_.inertializationHalflife) inertActive_ = false;
+    } else {
+      outPose_ = std::move(pc);
+    }
+  } else if (blending_) {
     const AnimationClip& oc = clips_[oldClip_];
-    oldTime_ += dt;
+    oldTime_ += dt * timeScale_[oldClip_];
     if (db_.isLoop(oldClip_) && oc.duration > 0.f) oldTime_ = std::fmod(oldTime_, oc.duration);
     else oldTime_ = std::min(oldTime_, oc.duration);
     Pose po = kin_.rootRemovedPose(oc, oldTime_);
