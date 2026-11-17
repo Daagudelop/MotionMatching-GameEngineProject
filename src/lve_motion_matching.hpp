@@ -52,8 +52,8 @@ struct MotionMatchingConfig {
   float minCostImprovement = 0.05f;  // un salto debe mejorar el coste al menos esto (evita saltos inútiles)
   // Giro automático hacia la dirección deseada (rad/s). Sirve cuando no hay clips de giro;
   // con buenos clips de giro puedes bajarlo o ponerlo a 0.
-  float steerTurnRate = 2.0f;       // velocidad máxima de giro (rad/s) a velocidad normal
-  float steerAccel = 8.0f;          // aceleración angular (rad/s²): el giro arranca y termina suave
+  float steerTurnRate = 1.5f;       // velocidad máxima de giro (rad/s) a velocidad normal
+  float steerAccel = 6.0f;          // aceleración angular (rad/s²): el giro arranca y termina suave
   float steerSpeedRef = 1.0f;       // a menos velocidad (m/s) el giro se reduce (evita pivotar clavado)
   float steerMinScale = 0.6f;       // fracción de la velocidad de giro cuando está parado
   // Para decidir qué clip usar, se supone que el personaje ya giró como máximo esto (rad):

@@ -23,6 +23,7 @@
 #include <cassert>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
@@ -141,6 +142,10 @@ void FirstApp::run() {
   // Si el esqueleto no tiene los huesos que pide motion matching (p. ej. CesiumMan), arranca en modo reproducción
   bool motionMatchingMode = matcher.ready();
   float hudTime = 0.f, hudWorst = 0.f;  // HUD en el título de la ventana
+  bool followCamera = true;             // tecla F: cámara que sigue al personaje / cámara libre
+  bool fWasDown = false;
+  glm::vec3 followPos{0.f};
+  bool followInit = false;
   int hudFrames = 0, hudLastTransitions = 0;
 
   // LVE tiene +Y hacia ABAJO: rotamos 180° sobre X para pasar del glTF (Y arriba) al mundo de LVE.
@@ -215,7 +220,14 @@ void FirstApp::run() {
 
     frameTime = glm::min(frameTime, 0.05f);  // evita saltos enormes de motion matching
 
-    cameraController.moveInPlaneXZ(lveWindow.getGLFWwindow(), frameTime, viewerObject);
+    {
+      const bool fDown = glfwGetKey(lveWindow.getGLFWwindow(), GLFW_KEY_F) == GLFW_PRESS;
+      if (fDown && !fWasDown) followCamera = !followCamera;
+      fWasDown = fDown;
+    }
+    if (!followCamera) {
+      cameraController.moveInPlaneXZ(lveWindow.getGLFWwindow(), frameTime, viewerObject);
+    }
 
     // ---- input del personaje: I/J/K/L mover, U correr, M = motion matching, 1..9 = clip ----
     {
@@ -259,7 +271,20 @@ void FirstApp::run() {
         character.modelMatrix = modelToLve;
       }
     }
-    camera.setViewYXZ(viewerObject.transform.translation, viewerObject.transform.rotation);
+    if (followCamera) {
+      // cámara en tercera persona: detrás (-Z de LVE, lado de la cámara original) y por encima (-Y), suavizada
+      const glm::vec3 root = glm::vec3(character.modelMatrix * glm::vec4(0.f, 0.f, 0.f, 1.f));
+      const glm::vec3 target = root + glm::vec3(0.f, -0.45f, 0.f);
+      const glm::vec3 wanted = target + glm::vec3(0.f, -0.55f, -2.3f);
+      if (!followInit) {
+        followPos = wanted;
+        followInit = true;
+      }
+      followPos += (wanted - followPos) * (1.f - std::exp(-4.f * frameTime));
+      camera.setViewTarget(followPos, target);
+    } else {
+      camera.setViewYXZ(viewerObject.transform.translation, viewerObject.transform.rotation);
+    }
 
     float aspect = lveRenderer.getAspectRatio();
     camera.setPerspectiveProjection(glm::radians(50.f), aspect, 0.1f, 100.f);
