@@ -182,6 +182,12 @@ class MotionMatcher {
   glm::vec2 velocity() const { return velocity_; }
   void setPosition(glm::vec3 p) { position_ = p; }
   void setYaw(float y) { yaw_ = y; }  // 0 = mira hacia +Z del espacio del glTF
+  // Ajusta el giro automático hacia la dirección deseada: velocidad máxima (rad/s) y aceleración
+  // (rad/s²).
+  void setSteering(float turnRate, float accel) {
+    cfg_.steerTurnRate = turnRate;
+    cfg_.steerAccel = accel;
+  }
 
   // Trayectoria predicha en coordenadas de mundo (para dibujar con billboards)
   const std::array<glm::vec3, 3>& predictedTrajectory() const { return debugTrajectory_; }
